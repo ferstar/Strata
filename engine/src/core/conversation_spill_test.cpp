@@ -591,6 +591,7 @@ int main() {
         {
             std::ifstream input(collision_index, std::ios::binary);
             std::string index((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            input.close();   // Windows cannot replace the sidecar while its read handle is open.
             const auto key = store.find(root_hit.serial)->keys.front();
             std::memcpy(index.data() + index.size() - sizeof(key) - 8, key.data(), sizeof(key));
             const uint64_t checksum = session_hash64(index.data(), index.size() - 8, 0);

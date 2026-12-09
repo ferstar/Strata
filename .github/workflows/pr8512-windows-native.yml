@@ -41,3 +41,28 @@ jobs:
           $build = Join-Path $env:RUNNER_TEMP 'strata-native'
           ctest --test-dir $build -C Release -R '^(conversation_file_test|conversation_spill_test|session_save_reclaim_test)$' --no-tests=error --output-on-failure
           exit $LASTEXITCODE
+
+  windows-baseline:
+    name: Windows MSVC baseline (unpatched #8512)
+    if: github.repository == 'ferstar/Strata'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 15c7dfb78c5e7d5f70d1190f3bdf4a18b1270a6a
+          persist-credentials: false
+      - name: Build exact unpatched SSD spill test
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'strata-baseline'
+          cmake -S engine -B $build -G 'Visual Studio 17 2022' -A x64 -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_NVME_L3=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --parallel 2 --target conversation_spill_test
+          exit $LASTEXITCODE
+      - name: Run exact unpatched SSD spill test
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'strata-baseline'
+          ctest --test-dir $build -C Release -R '^conversation_spill_test$' --no-tests=error --output-on-failure
+          exit $LASTEXITCODE
