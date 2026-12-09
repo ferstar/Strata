@@ -49,15 +49,17 @@ int main(int argc, char** argv) {
     }
     if (seed) {
         SavedConversation image;
+        image.cvec = false;
         image.live.ids = {11, 12, 13};
         image.live.gdn.assign(1024, 42);
         if (!store.put(image, id, why)) return fail("snapshot did not commit");
     } else if (resume) {
         const auto hit = store.best(std::vector<int32_t>{11, 12, 13, 14}, {}, false);
         SavedConversation image;
-        if (hit.tokens != 3 || !store.take_serial(hit.serial, id, {}, image, why) ||
-            image.live.ids != std::vector<int32_t>{11, 12, 13} ||
-            image.live.gdn.size() != 1024 || image.live.gdn.data()[0] != 42)
+        if (hit.tokens != 3) return fail("adopted prefix did not match the follow-up prompt");
+        if (!store.take_serial(hit.serial, id, {}, image, why)) return fail("adopted snapshot did not read");
+        if (image.live.ids != std::vector<int32_t>{11, 12, 13} ||
+            image.live.gdn != std::vector<uint8_t>(1024, 42))
             return fail("adopted snapshot did not restore the expected token IDs and payload");
     }
     store.close();
