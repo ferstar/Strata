@@ -192,6 +192,10 @@ public:
               const uint64_t* persist_fp = nullptr, const SessionFileIdentity* identity = nullptr) {
         close();
         std::error_code ec;
+        const bool durable = identity && identity->manifest != SessionDigest{};
+#if defined(_WIN32) && defined(STRATA_SESSION_SHA256)
+        if (durable && !session_private_directory(root, error)) return false;
+#endif
         std::filesystem::create_directories(root, ec);
         if (ec || !std::filesystem::is_directory(root, ec) || std::filesystem::is_symlink(root, ec)) {
             error = "spill folder " + root.string() + " cannot be used" + (ec ? ": " + ec.message() : std::string());
@@ -199,7 +203,6 @@ public:
         }
         const std::string keep = identity ? spill_detail::persist_name(*identity) :
                                  persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
-        const bool durable = identity && identity->manifest != SessionDigest{};
 #ifndef _WIN32
         if (durable && ::chmod(root.c_str(), 0700) != 0) {
             error = "cannot make the spill folder private";
@@ -210,6 +213,9 @@ public:
         if (cleaned) *cleaned = n;
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
+#if defined(_WIN32) && defined(STRATA_SESSION_SHA256)
+            if (durable && !session_private_directory(pdir, error)) return false;
+#endif
             std::error_code e3;
             if (!std::filesystem::is_symlink(pdir, e3) && (std::filesystem::is_directory(pdir, e3) || std::filesystem::create_directory(pdir, e3))) {
 #ifndef _WIN32

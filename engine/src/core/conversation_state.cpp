@@ -819,7 +819,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
 
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && defined(__linux__)
 bool conversation_stream_enabled() {
     const char* mode = std::getenv("STRATA_SESSION_READ");
     return mode && (!std::strcmp(mode, "async") || !std::strcmp(mode, "pread"));

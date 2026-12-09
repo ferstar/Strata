@@ -530,6 +530,11 @@ int main() {
     }
     {
         const auto directory = root / "durable";
+#ifdef _WIN32
+        const auto legacy_directory = root / "legacy-durable";
+#else
+        const auto& legacy_directory = directory;
+#endif
         SessionFileIdentity strong{};
         strong.manifest = session_sha256("manifest", 8);
         std::memcpy(&strong.model, strong.manifest.data(), 8);
@@ -538,7 +543,7 @@ int main() {
         ConversationSpill store;
         const uint64_t legacy_fingerprint = 0xa1;
         SpillNamespace legacy;
-        check(legacy.open(directory, error, nullptr, &legacy_fingerprint), "open legacy namespace for rollback");
+        check(legacy.open(legacy_directory, error, nullptr, &legacy_fingerprint), "open legacy namespace for rollback");
         const auto legacy_file = legacy.file_for(1);
         touch(legacy_file);
         legacy.close();
@@ -604,7 +609,7 @@ int main() {
               adopted == 0 && fs::exists(root_file),
               "another deployment scope finds no entries and keeps the first scope on disk");
         store.close();
-        check(legacy.open(directory, error, nullptr, &legacy_fingerprint) && fs::exists(root_file),
+        check(legacy.open(legacy_directory, error, nullptr, &legacy_fingerprint) && fs::exists(root_file),
               "legacy cleanup leaves strong namespaces on disk");
         legacy.close();
         check(store.open(directory, 64u << 20, error, nullptr, &strong, &adopted) && adopted == 2 &&

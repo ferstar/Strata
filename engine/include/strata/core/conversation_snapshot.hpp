@@ -203,7 +203,7 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
                                  SavedConversation& outgoing, const ModelGeometry& g);
 
 enum class ConversationRestore { restored, invalid, transfer_failed };
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && defined(__linux__)
 struct ConversationStreamStats {
     std::string backend;
     size_t pinned_bytes = 0, h2d_bytes = 0;

@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#if defined(_WIN32) && defined(STRATA_SESSION_SHA256)
+#include <filesystem>
+#endif
 #include <optional>
 #include <string>
 #include <utility>
@@ -31,6 +34,10 @@ struct SessionFileIdentity {
 
 #ifdef STRATA_SESSION_SHA256
 SessionDigest session_sha256(const void* data, size_t size);
+#ifdef _WIN32
+// Create or validate a directory with an owner-only, inheritable ACL (never rewrite an existing ACL).
+bool session_private_directory(const std::filesystem::path& path, std::string& error);
+#endif
 #endif
 
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity

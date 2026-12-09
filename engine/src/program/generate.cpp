@@ -15011,11 +15011,15 @@ int main(int argc, char** argv) {
                 config.switches.emplace_back("loop CD think end", o.loop_cd_think_end);
             }
 #endif
+#ifdef _WIN32
+            if (!strata::core::session_private_directory(root, error)) return false;
+#else
             std::error_code ec;
             if (std::filesystem::is_symlink(root, ec) || ::chmod(root.c_str(), 0700) != 0) {
                 error = "cannot make the deployment manifest directory private";
                 return false;
             }
+#endif
             return strata::core::session_deployment_identity(files, config, id, error,
                 (root / "deployment.hashes").string());
 #endif
@@ -15054,7 +15058,16 @@ int main(int argc, char** argv) {
                 try {
                     std::string e;
                     strata::core::SessionFileIdentity id;
-                    if (deployment_identity(root, id, e)) { persist_id = id; spill_id = id; }
+                    auto persist_root = root;
+#if defined(_WIN32) && defined(STRATA_SESSION_SHA256)
+                    // Protect a new child without changing the selected root or legacy cache ACLs.
+                    persist_root /= "deployment-v1-win";
+#endif
+                    if (deployment_identity(persist_root, id, e)) {
+                        root = std::move(persist_root);
+                        persist_id = id;
+                        spill_id = id;
+                    }
                     else std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-persist: the model cannot be fingerprinted (%s); "
                                               "a folder of this process is used\n", e.c_str());
                 } catch (...) {}
@@ -21210,7 +21223,7 @@ int main(int argc, char** argv) {
             };
             bool stream_pending = false;
             bool stream_installed = false;
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && defined(__linux__)
             size_t stream_tokens = 0, stream_checks = 0;
             uint64_t stream_bytes = 0;
 #endif
@@ -21222,7 +21235,7 @@ int main(int argc, char** argv) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && defined(__linux__)
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id &&
                     spill.persistent() && !use_mtp && strata::core::conversation_stream_enabled() &&
                     std::getenv("STRATA_CKPT_REREAD") == nullptr && std::getenv("STRATA_SNAPSHOT_VERIFY") == nullptr) {
@@ -21691,7 +21704,7 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes(), conversations.borrowed());
                 }
             }
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && defined(__linux__)
             if (stream_pending) {
                 using namespace strata::core;
                 const auto start = Clock::now();

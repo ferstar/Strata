@@ -20,7 +20,7 @@
 #include <string>
 #include <stdexcept>
 #include <system_error>
-#ifdef STRATA_SESSION_SHA256
+#if defined(STRATA_SESSION_SHA256) && !defined(_WIN32)
 #include <openssl/evp.h>
 #endif
 #ifdef _WIN32
@@ -31,6 +31,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef STRATA_SESSION_SHA256
+#include <aclapi.h>
+#include <bcrypt.h>
+#include <sddl.h>
+#endif
 #include <malloc.h>
 #include <process.h>
 #else
@@ -216,6 +221,7 @@ public:
     }
     bool is_open() const { return h_ != INVALID_HANDLE_VALUE; }
     bool direct() const { return false; }
+    HANDLE handle() const { return h_; }
     bool write_all(const uint8_t* p, size_t n) {
         while (n) {
             DWORD w = 0;
@@ -1192,6 +1198,21 @@ namespace {
 using FileStamp = std::array<uint64_t, 7>;
 using FileHashes = std::map<FileStamp, SessionDigest>;
 
+#ifdef _WIN32
+bool file_stamp(RawFile& file, FileStamp& stamp) {
+    FILE_ID_INFO id{};
+    FILE_STANDARD_INFO standard{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(file.handle(), FileIdInfo, &id, sizeof id) ||
+        !GetFileInformationByHandleEx(file.handle(), FileStandardInfo, &standard, sizeof standard) ||
+        !GetFileInformationByHandleEx(file.handle(), FileBasicInfo, &basic, sizeof basic) ||
+        standard.Directory || !basic.ChangeTime.QuadPart) return false;
+    stamp = {id.VolumeSerialNumber, load64(id.FileId.Identifier), uint64_t(standard.EndOfFile.QuadPart),
+             load64(id.FileId.Identifier + 8), uint64_t(basic.LastWriteTime.QuadPart),
+             uint64_t(basic.ChangeTime.QuadPart), 1};
+    return true;
+}
+#else
 bool file_stamp(RawFile& file, FileStamp& stamp) {
     struct stat s {};
     if (::fstat(file.descriptor(), &s) != 0) return false;
@@ -1200,6 +1221,68 @@ bool file_stamp(RawFile& file, FileStamp& stamp) {
              (uint64_t) s.st_ctim.tv_sec, (uint64_t) s.st_ctim.tv_nsec};
     return true;
 }
+#endif
+
+// Windows supplies SHA-256 through the system CNG provider. Keep the digest
+// format identical to OpenSSL and reuse a hash object for the per-token path.
+class DigestContext {
+public:
+#ifdef _WIN32
+    DigestContext() {
+        struct Provider {
+            BCRYPT_ALG_HANDLE handle = nullptr;
+            Provider() {
+                if (BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_HASH_REUSABLE_FLAG) < 0)
+                    throw std::runtime_error("SHA-256 provider unavailable");
+            }
+            ~Provider() { BCryptCloseAlgorithmProvider(handle, 0); }
+        };
+        static const Provider provider;
+        if (BCryptCreateHash(provider.handle, &hash_, nullptr, 0, nullptr, 0, BCRYPT_HASH_REUSABLE_FLAG) < 0)
+            throw std::runtime_error("SHA-256 initialization failed");
+    }
+    ~DigestContext() { BCryptDestroyHash(hash_); }
+    void begin() {} // BCryptFinishHash resets a reusable hash.
+    void update(const void* data, size_t size) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        while (size) {
+            const auto n = static_cast<ULONG>(std::min<size_t>(size, ULONG_MAX));
+            if (BCryptHashData(hash_, const_cast<uint8_t*>(p), n, 0) < 0)
+                throw std::runtime_error("SHA-256 update failed");
+            p += n;
+            size -= n;
+        }
+    }
+    void finish(SessionDigest& digest) {
+        if (BCryptFinishHash(hash_, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
+            throw std::runtime_error("SHA-256 finalization failed");
+    }
+private:
+    BCRYPT_HASH_HANDLE hash_ = nullptr;
+#else
+    DigestContext() = default;
+    void begin() {
+        // A null type reuses the selected OpenSSL provider after the first hash.
+        if (!ctx_ || EVP_DigestInit_ex(ctx_.get(), initialized_ ? nullptr : EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("SHA-256 initialization failed");
+        initialized_ = true;
+    }
+    void update(const void* data, size_t size) {
+        if (EVP_DigestUpdate(ctx_.get(), data, size) != 1)
+            throw std::runtime_error("SHA-256 update failed");
+    }
+    void finish(SessionDigest& digest) {
+        if (EVP_DigestFinal_ex(ctx_.get(), digest.data(), nullptr) != 1)
+            throw std::runtime_error("SHA-256 finalization failed");
+    }
+private:
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx_{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+    bool initialized_ = false;
+#endif
+public:
+    DigestContext(const DigestContext&) = delete;
+    DigestContext& operator=(const DigestContext&) = delete;
+};
 
 FileHashes load_file_hashes(const std::string& path) {
     if (path.empty()) return {};
@@ -1234,39 +1317,94 @@ void save_file_hashes(const std::string& path, const FileHashes& hashes) {
 }
 } // namespace
 
+#ifdef _WIN32
+bool session_private_directory(const std::filesystem::path& path, std::string& error) {
+    auto fail = [&](const char* message, DWORD code) {
+        error = std::string(message) + ": " + last_error(code);
+        return false;
+    };
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return fail("cannot query the cache owner's token", GetLastError());
+    const std::unique_ptr<void, decltype(&CloseHandle)> hold_token(token, CloseHandle);
+    // TOKEN_USER stores a pointer into this buffer; align it as the structure.
+    alignas(TOKEN_USER) uint8_t buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD used = 0;
+    if (!GetTokenInformation(token, TokenUser, buffer, sizeof buffer, &used))
+        return fail("cannot identify the cache owner", GetLastError());
+    PSID user = reinterpret_cast<const TOKEN_USER*>(buffer)->User.Sid;
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(user, &sid)) return fail("cannot identify the cache owner", GetLastError());
+    const std::unique_ptr<void, decltype(&LocalFree)> hold_sid(sid, LocalFree);
+    const std::wstring rights = std::wstring(L"O:") + sid + L"D:P(A;OICI;FA;;;" + sid + L")";
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rights.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+        return fail("cannot build the private cache ACL", GetLastError());
+    const std::unique_ptr<void, decltype(&LocalFree)> hold_descriptor(descriptor, LocalFree);
+    SECURITY_ATTRIBUTES attributes{sizeof attributes, descriptor, FALSE};
+    if (!CreateDirectoryW(path.c_str(), &attributes)) {
+        const DWORD why = GetLastError();
+        if (why != ERROR_ALREADY_EXISTS) return fail("cannot create the private cache directory", why);
+    }
+    const HANDLE directory = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) return fail("cannot inspect the private cache directory", GetLastError());
+    const std::unique_ptr<void, decltype(&CloseHandle)> hold_directory(directory, CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(directory, &info))
+        return fail("cannot inspect the private cache directory", GetLastError());
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        error = "the private cache path is not a regular directory";
+        return false;
+    }
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR actual = nullptr;
+    const DWORD status = GetSecurityInfo(directory, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &acl, nullptr, &actual);
+    if (status != ERROR_SUCCESS) return fail("cannot read the private cache ACL", status);
+    const std::unique_ptr<void, decltype(&LocalFree)> hold_actual(actual, LocalFree);
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    void* raw_ace = nullptr;
+    if (owner && EqualSid(owner, user) && acl && acl->AceCount == 1 &&
+        GetSecurityDescriptorControl(actual, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+        GetAce(acl, 0, &raw_ace)) {
+        const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw_ace);
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            ace->Header.AceFlags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) &&
+            ace->Mask == FILE_ALL_ACCESS && EqualSid(const_cast<DWORD*>(&ace->SidStart), user)) return true;
+    }
+    error = "the cache directory does not have its original owner-only ACL";
+    return false;
+}
+#endif
+
 SessionDigest session_sha256(const void* data, size_t size) {
-    using DigestContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
-    // Prefix hashing makes one digest per token. Reuse the thread's context and
-    // selected SHA-256 implementation to avoid fetching the provider for each token.
-    thread_local DigestContext context(nullptr, EVP_MD_CTX_free);
-    const EVP_MD* type = nullptr;
-    if (!context) {
-        context.reset(EVP_MD_CTX_new());
-        type = EVP_sha256();
-    }
-    SessionDigest digest;
-    if (!context || EVP_DigestInit_ex(context.get(), type, nullptr) != 1 ||
-        EVP_DigestUpdate(context.get(), data, size) != 1 ||
-        EVP_DigestFinal_ex(context.get(), digest.data(), nullptr) != 1) {
+    // Prefix hashing makes one digest per token; reuse the thread's context.
+    thread_local std::optional<DigestContext> context;
+    try {
+        if (!context) context.emplace();
+        SessionDigest digest;
+        context->begin();
+        context->update(data, size);
+        context->finish(digest);
+        return digest;
+    } catch (...) {
         context.reset();
-        throw std::runtime_error("SHA-256 unavailable");
+        throw;
     }
-    return digest;
 }
 #endif
 
 bool session_deployment_identity(const std::vector<SessionModelFile>& files, const SessionConfig& config,
                                  SessionFileIdentity& id, std::string& error, const std::string& hash_cache) {
 #ifdef STRATA_SESSION_SHA256
-    using DigestContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     try {
-        DigestContext manifest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-        DigestContext content(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-        if (!manifest || !content || EVP_DigestInit_ex(manifest.get(), EVP_sha256(), nullptr) != 1)
-            throw std::runtime_error("SHA-256 initialization failed");
-        SessionIdentityBuilder fields(0, [&](const void* p, size_t n) {
-            if (EVP_DigestUpdate(manifest.get(), p, n) != 1) throw std::runtime_error("SHA-256 update failed");
-        });
+        DigestContext manifest, content;
+        manifest.begin();
+        SessionIdentityBuilder fields(0, [&](const void* p, size_t n) { manifest.update(p, n); });
         fields.str("schema", "strata-session-v1/nvme-l3-1");
         session_config_fields(fields, config);
         for (const auto& [name, value] : config.deployment) fields.str(name, value);
@@ -1282,26 +1420,24 @@ bool session_deployment_identity(const std::vector<SessionModelFile>& files, con
                 uint64_t size = 0;
                 if (f.open_model(file.path, size)) {
                     FileStamp stamp, after;
-                    if (!file_stamp(f, stamp) || stamp[2] != size)
-                        throw std::runtime_error(file.role + ": file changed before hashing");
+                    if (!file_stamp(f, stamp))
+                        throw std::runtime_error(file.role + ": cannot verify stable file metadata");
+                    if (stamp[2] != size) throw std::runtime_error(file.role + ": file changed before hashing");
                     auto& digest = it->second.emplace();
                     const auto previous = saved.find(stamp);
                     const auto duplicate = current.find(stamp);
                     if (duplicate != current.end()) digest = duplicate->second;
                     else if (previous != saved.end()) digest = previous->second;
                     else {
-                        if (EVP_DigestInit_ex(content.get(), EVP_sha256(), nullptr) != 1)
-                            throw std::runtime_error("SHA-256 initialization failed");
+                        content.begin();
                         for (uint64_t offset = 0; offset < size;) {
                             const size_t n = std::min<uint64_t>(buffer.size(), size - offset);
                             if (!f.read_at(offset, buffer.data(), n))
                                 throw std::runtime_error(file.role + ": " + f.error());
-                            if (EVP_DigestUpdate(content.get(), buffer.data(), n) != 1)
-                                throw std::runtime_error("SHA-256 update failed");
+                            content.update(buffer.data(), n);
                             offset += n;
                         }
-                        if (EVP_DigestFinal_ex(content.get(), digest.data(), nullptr) != 1)
-                            throw std::runtime_error("SHA-256 finalization failed");
+                        content.finish(digest);
                     }
                     if (!file_stamp(f, after) || after != stamp)
                         throw std::runtime_error(file.role + ": file changed during hashing");
@@ -1315,8 +1451,7 @@ bool session_deployment_identity(const std::vector<SessionModelFile>& files, con
             if (it->second) fields.bytes("sha256", it->second->data(), it->second->size());
             else fields.u64("absent", 1);
         }
-        if (EVP_DigestFinal_ex(manifest.get(), id.manifest.data(), nullptr) != 1)
-            throw std::runtime_error("SHA-256 finalization failed");
+        manifest.finish(id.manifest);
         std::memcpy(&id.model, id.manifest.data(), 8);
         std::memcpy(&id.config, id.manifest.data() + 8, 8);
         if (!hash_cache.empty() && current != saved) save_file_hashes(hash_cache, current);
