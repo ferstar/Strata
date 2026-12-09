@@ -1,0 +1,43 @@
+name: PR 8512 Windows native verification
+
+on:
+  push:
+    branches: [test/pr-8512-windows-persistence]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    if: github.repository == 'ferstar/Strata'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure and build native x64 MSVC CPU tests
+        id: build
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'strata-native'
+          cmake -S engine -B $build -G 'Visual Studio 17 2022' -A x64 -DSTRATA_BUILD_TESTS=ON -DSTRATA_BUILD_CONVERSATION_TESTS=ON -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_NVME_L3=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --parallel 2 --target conversation_file_test conversation_spill_test session_save_reclaim_test pr8512_windows_restart_test
+          exit $LASTEXITCODE
+      - name: Verify restart and deployment isolation across native processes
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'strata-pr8512-fixture'
+          $exe = Join-Path $env:RUNNER_TEMP 'strata-native\Release\pr8512_windows_restart_test.exe'
+          foreach ($mode in @('seed', 'resume', 'different-scope', 'resume')) {
+            & $exe $mode $fixture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Run file, spill, and save-reclaim tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'strata-native'
+          ctest --test-dir $build -C Release -R '^(conversation_file_test|conversation_spill_test|session_save_reclaim_test)$' --no-tests=error --output-on-failure
+          exit $LASTEXITCODE
