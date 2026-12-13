@@ -143,6 +143,9 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    void enable_shared_head();
+    static bool shared_head(Dflash2Drafter** slots, int count, std::string& err);
+    bool ensure_drafts(int count, int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -182,6 +185,16 @@ private:
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    void select_head(const float* logits, int count, cudaStream_t stream);
+    bool split_head_ = false;
+    bool split_block_ = false;
+    bool pending_block_ = false;
+    bool partial_block_ = false;
+    cudaGraphExec_t slot_graph_ = nullptr;
+    Dflash2Drafter* partners_[2] = {};
+    bool joint_block(Dflash2Drafter** slots, std::string& err);
+    bool finish_block(std::string& err);
+    int head_done_ = 0;
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
     struct Prof;
