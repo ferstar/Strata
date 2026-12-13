@@ -15050,6 +15050,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        const char* balance_env = std::getenv("STRATA_AD102_BALANCE");
+        const bool balance_slots = o.batch == 3 && balance_env && !std::strcmp(balance_env, "1");
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -18984,6 +18986,19 @@ int main(int argc, char** argv) {
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
                 const int spare = std::max(0, win_cap - nact);
+                const auto predictable = [](const BSlot& state) {
+                    return state.drafts_off >= 12 && state.drafts_acc * 10 >= state.drafts_off * 9;
+                };
+                if (balance_slots && nact == 3 && spare == 5 && !batch_sfx_on &&
+                    std::all_of(bs.begin(), bs.end(), predictable)) {
+                    auto remaining = [&](int slot) {
+                        const BSlot& state = bs[(size_t) slot];
+                        return strata::core::slot_cap(state.max_new, state.hold) - state.produced;
+                    };
+                    for (int index = 0; index < 2; ++index)
+                        if (remaining(act_ids[index]) < remaining(act_ids[2]))
+                            std::swap(act_ids[index], act_ids[2]);
+                }
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
